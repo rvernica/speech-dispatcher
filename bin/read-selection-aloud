@@ -32,56 +32,110 @@
 #      nothing. A settle delay did not reliably avoid it.
 #
 # Driving piper-speak directly gives ordinary process control: one child per
-# paragraph, killed to skip. Rate is still read from speechd.conf so there is a
-# single place to change speed; other speech-dispatcher clients (Firefox, Orca)
-# are unaffected by this file.
+# paragraph, killed to skip. Rate and voice are both read from the
+# speech-dispatcher configuration, so both paths change together.
 
 set -uo pipefail
 
-STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/read-aloud"
+SPEECHD_CONF="$HOME/.config/speech-dispatcher/speechd.conf"
+MODULE_CONF="$HOME/.config/speech-dispatcher/modules/piper-generic.conf"
+PIPER_SPEAK="$HOME/.local/bin/piper-speak"
+DEBUG_FILE="$HOME/.cache/read-aloud.debug"
+
+# Per-user state directory. XDG_RUNTIME_DIR is already private (0700, owned by
+# the user). The fallback must not be a shared, world-predictable path, because
+# `mkdir --parents` succeeds on an existing directory whatever its owner — which
+# would let anyone pre-create it and symlink reader.pid onto a file we would then
+# truncate, or plant a pid for --stop to kill.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+	STATE_DIR="$XDG_RUNTIME_DIR/read-aloud"
+else
+	STATE_DIR="/tmp/read-aloud-$(id --user)"
+fi
 PID_FILE="$STATE_DIR/reader.pid"
 CUR_FILE="$STATE_DIR/current.pid"
-DEBUG_FILE="$HOME/.cache/read-aloud.debug"
-SPEECHD_CONF="$HOME/.config/speech-dispatcher/speechd.conf"
+LOCK_FILE="$STATE_DIR/start.lock"
 
-mkdir --parents "$STATE_DIR"
+if [ -L "$STATE_DIR" ]; then
+	printf 'read-selection-aloud: state dir is a symlink, refusing: %s\n' "$STATE_DIR" >&2
+	exit 1
+fi
+mkdir --parents --mode=700 "$STATE_DIR" || exit 1
+if [ "$(stat --format=%u "$STATE_DIR" 2>/dev/null)" != "$(id --user)" ]; then
+	printf 'read-selection-aloud: state dir not owned by us, refusing: %s\n' "$STATE_DIR" >&2
+	exit 1
+fi
 
 log() {
 	[ -f "$DEBUG_FILE" ] && printf '%s\n' "$*" >> "$DEBUG_FILE"
 	return 0
 }
 
-pid_alive() {
-	local f=$1 pid
-	[ -r "$f" ] || return 1
-	pid=$(cat "$f" 2>/dev/null) || return 1
-	[ -n "$pid" ] || return 1
-	kill -0 "$pid" 2>/dev/null
+# `kill -0` only proves *some* process holds that pid. A pid file can outlive its
+# process (SIGKILL, a crash, a runtime dir surviving a reboot), and after pid
+# reuse a bare toggle would kill an unrelated process of ours instead of reading.
+# So check identity via /proc too.
+pid_matches() {
+	local pid=$1 want=$2
+	[ -r "/proc/$pid/cmdline" ] || return 1
+	tr '\0' '\n' < "/proc/$pid/cmdline" | grep --quiet --fixed-strings -- "$want"
 }
 
-# End the paragraph currently being spoken. piper-speak traps TERM and tears
-# down its own pipeline, so killing it is enough; pw-play is swept as a
-# fallback in case the trap is missed.
-silence_current() {
-	if pid_alive "$CUR_FILE"; then
-		kill "$(cat "$CUR_FILE")" 2>/dev/null
+# $1 = pid file, $2 = string expected in that process's command line. Discards
+# the pid file when it is stale, so a bad file cannot wedge the toggle forever.
+pid_alive() {
+	local f=$1 want=$2 pid
+	[ -r "$f" ] || return 1
+	pid=$(cat "$f" 2>/dev/null) || return 1
+	case $pid in
+	'' | *[!0-9]*)
+		rm --force "$f"
+		return 1
+		;;
+	esac
+	if ! kill -0 "$pid" 2>/dev/null || ! pid_matches "$pid" "$want"; then
+		log "discarding stale pid file $f (pid $pid)"
+		rm --force "$f"
+		return 1
 	fi
-	pkill --exact pw-play 2>/dev/null
+	return 0
+}
+
+# End the paragraph currently being spoken.
+#
+# Only this reader's own child is touched. An earlier version used
+# `pkill --exact pw-play`, which killed *every* pw-play owned by the user —
+# including the one behind speech-dispatcher's own piper-speak, so stopping or
+# skipping here also cut off Firefox Reader Mode or Orca mid-sentence.
+silence_current() {
+	local pid kids
+	if pid_alive "$CUR_FILE" piper-speak; then
+		pid=$(cat "$CUR_FILE")
+		# Collect the pipeline members before killing the wrapper: once it is
+		# gone, so is the parent link. piper-speak traps TERM and tears down its
+		# own pipeline, so these are only a fallback for a missed trap.
+		kids=$(pgrep --parent "$pid" 2>/dev/null) || kids=
+		kill "$pid" 2>/dev/null
+		# Word splitting is intended here — pgrep may return several pids.
+		# shellcheck disable=SC2086
+		[ -n "$kids" ] && kill $kids 2>/dev/null
+	fi
+	rm --force "$CUR_FILE"
 	return 0
 }
 
 stop_all() {
-	if pid_alive "$PID_FILE"; then
+	if pid_alive "$PID_FILE" read-selection-aloud; then
 		kill "$(cat "$PID_FILE")" 2>/dev/null
 	fi
 	silence_current
-	rm --force "$PID_FILE" "$CUR_FILE"
+	rm --force "$PID_FILE"
 	return 0
 }
 
 case "${1:-}" in
 --skip)
-	if pid_alive "$PID_FILE"; then
+	if pid_alive "$PID_FILE" read-selection-aloud; then
 		log "skip requested"
 		# Leave the loop alone: it advances when its child dies.
 		silence_current
@@ -103,9 +157,19 @@ case "${1:-}" in
 esac
 
 # Bare invocation toggles.
-if pid_alive "$PID_FILE"; then
+if pid_alive "$PID_FILE" read-selection-aloud; then
 	log "toggle -> stop"
 	stop_all
+	exit 0
+fi
+
+# Serialise the start path. Reading the selection, splitting it and writing the
+# pid file take hundreds of milliseconds, so two quick presses (or key repeat)
+# could both pass the check above and start two readers speaking at once — the
+# second overwriting the first's pid file, leaving the first unstoppable.
+exec 9> "$LOCK_FILE"
+if ! flock --exclusive --nonblock 9; then
+	log "another start is already in progress, ignoring"
 	exit 0
 fi
 
@@ -117,10 +181,17 @@ if [ -z "${text//[[:space:]]/}" ]; then
 	exit 0
 fi
 
-# Keep speed in step with speech-dispatcher's configured default.
+# Keep speed and voice in step with the speech-dispatcher configuration so there
+# is a single place to change either.
 rate=$(sed --quiet --regexp-extended 's/^DefaultRate[[:space:]]+([-0-9]+).*/\1/p' \
 	"$SPEECHD_CONF" 2>/dev/null | tail --lines=1)
 [ -n "$rate" ] || rate=0
+
+voice=$(sed --quiet --regexp-extended 's/^DefaultVoice[[:space:]]+"?([^"[:space:]]+)"?.*/\1/p' \
+	"$MODULE_CONF" 2>/dev/null | tail --lines=1)
+
+speak_args=(--rate "$rate")
+[ -n "$voice" ] && speak_args+=(--voice "$voice")
 
 # Split on blank lines, collapsing internal whitespace so wrapped lines read as
 # continuous prose. NUL-separated so paragraph text can contain anything.
@@ -137,16 +208,16 @@ for para in re.split(r"\n\s*\n", sys.stdin.read()):
 [ "${#paragraphs[@]}" -gt 0 ] || exit 0
 
 echo $$ > "$PID_FILE"
-trap 'silence_current; rm --force "$PID_FILE" "$CUR_FILE"; exit 0' TERM INT HUP
+trap 'silence_current; rm --force "$PID_FILE"; exit 0' TERM INT HUP
 trap 'rm --force "$PID_FILE" "$CUR_FILE"' EXIT
 
-log "reading ${#paragraphs[@]} paragraph(s) at rate $rate"
+log "reading ${#paragraphs[@]} paragraph(s) at rate $rate voice ${voice:-<piper-speak default>}"
 
 for i in "${!paragraphs[@]}"; do
 	log "paragraph $((i + 1))/${#paragraphs[@]}: ${paragraphs[$i]:0:40}"
 	# Absolute path: ~/.local/bin is not on PATH in the stripped environment
 	# gnome-settings-daemon uses to launch custom shortcuts.
-	printf '%s' "${paragraphs[$i]}" | "$HOME/.local/bin/piper-speak" --rate "$rate" &
+	printf '%s' "${paragraphs[$i]}" | "$PIPER_SPEAK" "${speak_args[@]}" &
 	child=$!
 	echo "$child" > "$CUR_FILE"
 	wait "$child"

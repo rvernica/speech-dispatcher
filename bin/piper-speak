@@ -16,14 +16,27 @@ DEFAULT_VOICE=en_US-hfc_female-medium
 voice=$DEFAULT_VOICE
 rate=0
 
+# Each option requires its value to be present. Without the explicit check,
+# `shift 2` with only one positional parameter left returns 1 and shifts
+# nothing (shift_verbose is off, and there is no `set -e`), so the loop spins
+# forever at 100% CPU. Reachable as simply as `piper-speak --rate`.
+require_value() {
+	if [ "$2" -lt 2 ]; then
+		printf 'piper-speak: %s requires a value\n' "$1" >&2
+		exit 2
+	fi
+}
+
 while [ $# -gt 0 ]; do
 	case $1 in
 	--voice)
-		voice=${2:-}
+		require_value --voice $#
+		voice=$2
 		shift 2
 		;;
 	--rate)
-		rate=${2:-0}
+		require_value --rate $#
+		rate=$2
 		shift 2
 		;;
 	*)
@@ -35,6 +48,15 @@ done
 
 # speech-dispatcher passes an empty $VOICE when the client didn't ask for one.
 [ -n "$voice" ] || voice=$DEFAULT_VOICE
+
+# Fail loudly rather than leaving bash to emit "No such file or directory" from
+# inside the pipeline. A missing piper is already surfaced as a non-zero exit by
+# pipefail, but the message is much clearer from here.
+if [ ! -x "$PIPER" ]; then
+	printf 'piper-speak: piper not found or not executable: %s\n' "$PIPER" >&2
+	printf 'piper-speak: install with: uv tool install --python 3.12 piper-tts\n' >&2
+	exit 1
+fi
 
 model=$VOICE_DIR/$voice.onnx
 if [ ! -r "$model" ]; then

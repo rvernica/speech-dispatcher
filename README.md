@@ -19,9 +19,11 @@ place, so the files live here and speech-dispatcher still finds them:
 ├── speechd.conf                  <- ~/.config/speech-dispatcher/speechd.conf
 ├── modules/
 │   └── piper-generic.conf        <- ~/.config/speech-dispatcher/modules/
-└── bin/
-    ├── piper-speak               <- ~/.local/bin/piper-speak
-    └── read-selection-aloud      <- ~/.local/bin/read-selection-aloud
+├── bin/
+│   ├── piper-speak               <- ~/.local/bin/piper-speak
+│   └── read-selection-aloud      <- ~/.local/bin/read-selection-aloud
+└── tests/
+    └── smoke.sh
 ```
 
 Everything is symlinked into place from here, so the working copy is the only
@@ -41,9 +43,10 @@ Nothing under `/etc` is modified.
 | `bin/piper-speak` | Synthesis + playback. Converts speech-dispatcher's rate into piper's `--length-scale`, reads the voice's sample rate from its JSON, streams `piper --output-raw` into `pw-play`. |
 | `bin/read-selection-aloud` | Reads the PRIMARY selection one paragraph at a time, with stop and skip. Bound to the keyboard shortcuts below. |
 
-**Paths are hardcoded to `/home/vernica`** in `modules/piper-generic.conf` (the
-`GenericExecuteSynth` and `GenericCmdDependency` lines) and in
-`bin/read-selection-aloud`. Adjust both if you use this anywhere else.
+**`modules/piper-generic.conf` hardcodes `/home/vernica`** on its
+`GenericExecuteSynth` and `GenericCmdDependency` lines — speech-dispatcher does
+not expand `~` or `$HOME` there. That is the only file needing edits for another
+user; both scripts use `$HOME` throughout.
 
 Both carry substantial comments explaining *why* they are written the way they
 are — read those before changing them. Several obvious-looking simplifications
@@ -96,11 +99,14 @@ echo "text" | piper-speak --rate 40                     # bypass speech-dispatch
 # onnxruntime wheels.
 uv tool install --python 3.12 piper-tts
 
-# Voices.
+# Voices. All four are needed because modules/piper-generic.conf registers four
+# AddVoice entries; selecting a voice type whose model is absent fails with no
+# audible feedback. Drop the ones you don't want from that file if you'd rather
+# fetch fewer (~60 MB each, 116 MB for ryan-high).
 mkdir --parents ~/.local/share/piper/voices
 ~/.local/share/uv/tools/piper-tts/bin/python -m piper.download_voices \
     --download-dir ~/.local/share/piper/voices \
-    en_US-hfc_female-medium
+    en_US-hfc_female-medium en_US-lessac-medium en_GB-alba-medium en_US-ryan-high
 
 # Config and scripts, symlinked from a clone of this repo.
 mkdir --parents ~/.config/speech-dispatcher ~/.local/bin
@@ -180,7 +186,9 @@ starts to sound clipped.
 
 `read-selection-aloud` parses this same value out of `speechd.conf` on every
 invocation, so the hotkey picks up a change immediately. speech-dispatcher
-clients (Firefox, Orca) need a daemon restart.
+clients (Firefox, Orca) need a daemon restart. The voice is shared the same way —
+the hotkey reads `DefaultVoice` from `modules/piper-generic.conf` — so changing
+either setting moves both paths together.
 
 Diminishing returns are real: piper pads each sentence with a fixed amount of
 silence that `length_scale` does not shrink, so on short text the difference
@@ -271,6 +279,25 @@ command-line flag" warning banner when the flag is used. Firefox needs no flag.
 apostrophe-injection bug, and at the raw shell level it is — but
 speech-dispatcher escapes the text before substitution, so apostrophes arrive
 intact. It does strip `+`, so "Super+Alt+S" is read aloud as "Super Alt S".
+
+## Tests
+
+```sh
+tests/smoke.sh
+```
+
+Covers argument handling (including missing option values, which once caused an
+infinite loop), stale and malformed pid files, the empty selection, and paragraph
+splitting. Runs against the installed symlinks in `~/.local/bin`, so it tests
+what the keyboard shortcuts actually invoke. Every invocation is wrapped in
+`timeout`, so a hang is reported as a failure rather than wedging the run.
+
+It overwrites the PRIMARY selection and briefly plays audio. Also runs
+`shellcheck` over both scripts when present:
+
+```sh
+sudo dnf install ShellCheck
+```
 
 ## Debugging
 
