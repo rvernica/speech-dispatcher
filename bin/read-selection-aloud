@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# read-selection-aloud — speak the Wayland PRIMARY selection, one paragraph at a
+# time, with stop and skip controls.
+#
+#   (no arguments)  toggle: stop if currently reading, otherwise start
+#   --skip          abandon the current paragraph and move to the next
+#   --stop          stop unconditionally
+#
+# Bound to GNOME custom shortcuts:
+#   Alt+Esc        toggle (start / stop)
+#   Shift+Alt+Esc  skip to next paragraph
+#
+# Both combinations were taken from the window manager. Restore with:
+#   gsettings reset org.gnome.desktop.wm.keybindings cycle-windows
+#   gsettings reset org.gnome.desktop.wm.keybindings cycle-windows-backward
+#
+# Super+Alt+S is deliberately NOT used for stop: it is GNOME's built-in
+# screen-reader toggle, hardcoded in gnome-settings-daemon rather than stored in
+# gsettings, so it is invisible to a conflict scan and launches Orca instead.
+#
+# This script calls piper-speak directly instead of going through
+# speech-dispatcher, which is a deliberate reversal of the original design. Two
+# speech-dispatcher behaviours made the loop unworkable, both established by
+# testing rather than documentation:
+#
+#   1. `spd-say --cancel` does not affect other clients' messages. Each spd-say
+#      invocation is its own client, so calling it from a second process is a
+#      no-op — it cannot stop playback started elsewhere.
+#   2. Killing a client to stop it works, but cancel-on-disconnect is
+#      asynchronous: the next message submitted lands while the cancel is still
+#      in flight and is silently swallowed, returning rc=0 having spoken
+#      nothing. A settle delay did not reliably avoid it.
+#
+# Driving piper-speak directly gives ordinary process control: one child per
+# paragraph, killed to skip. Rate is still read from speechd.conf so there is a
+# single place to change speed; other speech-dispatcher clients (Firefox, Orca)
+# are unaffected by this file.
+
+set -uo pipefail
+
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/read-aloud"
+PID_FILE="$STATE_DIR/reader.pid"
+CUR_FILE="$STATE_DIR/current.pid"
+DEBUG_FILE="$HOME/.cache/read-aloud.debug"
+SPEECHD_CONF="$HOME/.config/speech-dispatcher/speechd.conf"
+
+mkdir --parents "$STATE_DIR"
+
+log() {
+	[ -f "$DEBUG_FILE" ] && printf '%s\n' "$*" >> "$DEBUG_FILE"
+	return 0
+}
+
+pid_alive() {
+	local f=$1 pid
+	[ -r "$f" ] || return 1
+	pid=$(cat "$f" 2>/dev/null) || return 1
+	[ -n "$pid" ] || return 1
+	kill -0 "$pid" 2>/dev/null
+}
+
+# End the paragraph currently being spoken. piper-speak traps TERM and tears
+# down its own pipeline, so killing it is enough; pw-play is swept as a
+# fallback in case the trap is missed.
+silence_current() {
+	if pid_alive "$CUR_FILE"; then
+		kill "$(cat "$CUR_FILE")" 2>/dev/null
+	fi
+	pkill --exact pw-play 2>/dev/null
+	return 0
+}
+
+stop_all() {
+	if pid_alive "$PID_FILE"; then
+		kill "$(cat "$PID_FILE")" 2>/dev/null
+	fi
+	silence_current
+	rm --force "$PID_FILE" "$CUR_FILE"
+	return 0
+}
+
+case "${1:-}" in
+--skip)
+	if pid_alive "$PID_FILE"; then
+		log "skip requested"
+		# Leave the loop alone: it advances when its child dies.
+		silence_current
+	else
+		log "skip requested but nothing is reading"
+	fi
+	exit 0
+	;;
+--stop)
+	log "stop requested"
+	stop_all
+	exit 0
+	;;
+'') ;;
+*)
+	printf 'read-selection-aloud: unknown argument: %s\n' "$1" >&2
+	exit 2
+	;;
+esac
+
+# Bare invocation toggles.
+if pid_alive "$PID_FILE"; then
+	log "toggle -> stop"
+	stop_all
+	exit 0
+fi
+
+text=$(wl-paste --primary --no-newline 2>/dev/null) || text=
+
+if [ -z "${text//[[:space:]]/}" ]; then
+	notify-send --app-name="Read aloud" --icon=audio-speakers \
+		"Nothing selected" "Highlight some text first." 2>/dev/null
+	exit 0
+fi
+
+# Keep speed in step with speech-dispatcher's configured default.
+rate=$(sed --quiet --regexp-extended 's/^DefaultRate[[:space:]]+([-0-9]+).*/\1/p' \
+	"$SPEECHD_CONF" 2>/dev/null | tail --lines=1)
+[ -n "$rate" ] || rate=0
+
+# Split on blank lines, collapsing internal whitespace so wrapped lines read as
+# continuous prose. NUL-separated so paragraph text can contain anything.
+mapfile -d '' -t paragraphs < <(
+	printf '%s' "$text" | python3 -c '
+import re, sys
+for para in re.split(r"\n\s*\n", sys.stdin.read()):
+    para = " ".join(para.split())
+    if para:
+        sys.stdout.write(para + "\0")
+'
+)
+
+[ "${#paragraphs[@]}" -gt 0 ] || exit 0
+
+echo $$ > "$PID_FILE"
+trap 'silence_current; rm --force "$PID_FILE" "$CUR_FILE"; exit 0' TERM INT HUP
+trap 'rm --force "$PID_FILE" "$CUR_FILE"' EXIT
+
+log "reading ${#paragraphs[@]} paragraph(s) at rate $rate"
+
+for i in "${!paragraphs[@]}"; do
+	log "paragraph $((i + 1))/${#paragraphs[@]}: ${paragraphs[$i]:0:40}"
+	# Absolute path: ~/.local/bin is not on PATH in the stripped environment
+	# gnome-settings-daemon uses to launch custom shortcuts.
+	printf '%s' "${paragraphs[$i]}" | "$HOME/.local/bin/piper-speak" --rate "$rate" &
+	child=$!
+	echo "$child" > "$CUR_FILE"
+	wait "$child"
+	log "  paragraph $((i + 1)) returned rc=$?"
+	rm --force "$CUR_FILE"
+done
+
+log "finished"

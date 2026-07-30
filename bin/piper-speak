@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# piper-speak — read text on stdin and speak it with piper through PipeWire.
+#
+# Serves as the synthesis backend for speech-dispatcher's sd_generic module
+# (see ~/.config/speech-dispatcher/modules/piper-generic.conf) and is also
+# usable on its own:  echo "hello" | piper-speak --rate 20
+#
+# Managed by uv:  uv tool upgrade piper-tts
+
+set -uo pipefail
+
+PIPER=$HOME/.local/bin/piper
+VOICE_DIR=$HOME/.local/share/piper/voices
+DEFAULT_VOICE=en_US-hfc_female-medium
+
+voice=$DEFAULT_VOICE
+rate=0
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--voice)
+		voice=${2:-}
+		shift 2
+		;;
+	--rate)
+		rate=${2:-0}
+		shift 2
+		;;
+	*)
+		printf 'piper-speak: unknown argument: %s\n' "$1" >&2
+		exit 2
+		;;
+	esac
+done
+
+# speech-dispatcher passes an empty $VOICE when the client didn't ask for one.
+[ -n "$voice" ] || voice=$DEFAULT_VOICE
+
+model=$VOICE_DIR/$voice.onnx
+if [ ! -r "$model" ]; then
+	printf 'piper-speak: no such voice: %s\n' "$model" >&2
+	exit 1
+fi
+
+# speech-dispatcher's rate runs -100..100 where higher is faster; piper's
+# --length-scale is the inverse (higher is slower). Map exponentially so +100
+# is roughly double speed and -100 roughly half.
+length_scale=$(awk -v r="${rate:-0}" 'BEGIN { printf "%.4f", 2 ^ (-r / 100) }')
+
+# Sample rate is a property of the voice, not a constant — read it from the
+# model's companion JSON so a 16kHz or 44.1kHz voice doesn't play at the wrong
+# pitch.
+sample_rate=$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    print(json.load(f)["audio"]["sample_rate"])
+' "$model.json") || exit 1
+
+# Opt-in tracing: `touch ~/.cache/piper-speak.debug` to record what
+# speech-dispatcher actually passes in, then delete the file to stop. Useful
+# because the module's own log stays silent with Debug 0.
+if [ -f "$HOME/.cache/piper-speak.debug" ]; then
+	printf 'voice=%s rate=%s length_scale=%s sample_rate=%s\n' \
+		"$voice" "$rate" "$length_scale" "$sample_rate" \
+		>> "$HOME/.cache/piper-speak.debug"
+fi
+
+# Deliberately NO `set -m` here. speech-dispatcher cancels a generic module by
+# SIGKILLing the module's whole process group, so the pipeline must stay in that
+# group to be torn down with it. Enabling job control would move the pipeline
+# into a group of its own, and pw-play would survive every cancel as an orphan.
+"$PIPER" --model "$model" --length-scale "$length_scale" --output-raw |
+	pw-play --raw --rate "$sample_rate" --channels 1 --format s16 - &
+player=$!
+
+# Belt and braces for direct invocation, where the signal arrives at this script
+# alone rather than at the group. Killing the player closes the pipe, so piper
+# exits on EPIPE.
+trap 'kill "$player" 2>/dev/null; exit 0' TERM INT HUP
+
+wait "$player" 2>/dev/null
