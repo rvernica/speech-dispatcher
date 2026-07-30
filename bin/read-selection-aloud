@@ -40,7 +40,8 @@ set -uo pipefail
 SPEECHD_CONF="$HOME/.config/speech-dispatcher/speechd.conf"
 MODULE_CONF="$HOME/.config/speech-dispatcher/modules/piper-generic.conf"
 PIPER_SPEAK="$HOME/.local/bin/piper-speak"
-DEBUG_FILE="$HOME/.cache/read-aloud.debug"
+# Overridable so a test run cannot clobber the user's own trace file.
+DEBUG_FILE="${READ_ALOUD_DEBUG:-$HOME/.cache/read-aloud.debug}"
 
 # Per-user state directory. XDG_RUNTIME_DIR is already private (0700, owned by
 # the user). The fallback must not be a shared, world-predictable path, because
@@ -120,16 +121,30 @@ silence_current() {
 		# shellcheck disable=SC2086
 		[ -n "$kids" ] && kill $kids 2>/dev/null
 	fi
-	rm --force "$CUR_FILE"
+	# Deliberately no `rm` of CUR_FILE here. Its lifecycle belongs to the reader
+	# loop and the EXIT trap: removing it from an external --skip could delete the
+	# pid of the *next* paragraph if the loop had already woken and registered it,
+	# leaving that child unsupervised and unstoppable.
 	return 0
 }
 
 stop_all() {
+	local reader kids
 	if pid_alive "$PID_FILE" read-selection-aloud; then
-		kill "$(cat "$PID_FILE")" 2>/dev/null
+		reader=$(cat "$PID_FILE")
+		# There is a window between spawning a paragraph's child and recording its
+		# pid. A signal landing in it leaves the reader's own trap looking at a
+		# stale CUR_FILE, so that child would keep speaking with nothing left to
+		# stop it. Sweep the reader's own descendants to cover it — scoped to our
+		# reader, so other speech-dispatcher clients are untouched.
+		kids=$(pgrep --parent "$reader" 2>/dev/null) || kids=
+		kill "$reader" 2>/dev/null
+		# Word splitting is intended here — pgrep may return several pids.
+		# shellcheck disable=SC2086
+		[ -n "$kids" ] && kill $kids 2>/dev/null
 	fi
 	silence_current
-	rm --force "$PID_FILE"
+	rm --force "$PID_FILE" "$CUR_FILE"
 	return 0
 }
 
@@ -163,13 +178,22 @@ if pid_alive "$PID_FILE" read-selection-aloud; then
 	exit 0
 fi
 
-# Serialise the start path. Reading the selection, splitting it and writing the
-# pid file take hundreds of milliseconds, so two quick presses (or key repeat)
-# could both pass the check above and start two readers speaking at once — the
-# second overwriting the first's pid file, leaving the first unstoppable.
+# Serialise starting. Reading the selection, splitting it and writing the pid file
+# take hundreds of milliseconds, so two quick presses (or key repeat) could both
+# pass the check above and start two readers speaking at once — the second
+# overwriting the first's pid file, leaving the first unstoppable.
+#
+# The lock is held for the whole reading session, not just this setup. Releasing
+# it after writing the pid file is not enough: a second invocation does its
+# pid_alive check *before* taking the lock, so it would still pass that check and
+# then acquire the just-released lock. Holding it throughout makes the pid file
+# and the lock agree. The synthesis children get the fd closed (see 9>&- below)
+# so they never hold it on our behalf.
 exec 9> "$LOCK_FILE"
 if ! flock --exclusive --nonblock 9; then
 	log "another start is already in progress, ignoring"
+	notify-send --app-name="Read aloud" --icon=audio-speakers \
+		"Already starting" "A read-aloud is already being started." 2>/dev/null
 	exit 0
 fi
 
@@ -217,7 +241,12 @@ for i in "${!paragraphs[@]}"; do
 	log "paragraph $((i + 1))/${#paragraphs[@]}: ${paragraphs[$i]:0:40}"
 	# Absolute path: ~/.local/bin is not on PATH in the stripped environment
 	# gnome-settings-daemon uses to launch custom shortcuts.
-	printf '%s' "${paragraphs[$i]}" | "$PIPER_SPEAK" "${speak_args[@]}" &
+	# 9>&- matters: an flock belongs to the open file description, and fds made
+	# by `exec 9>` are inherited across exec. Without this the synthesis children
+	# would hold the start lock themselves, so a stop followed by a quick restart
+	# would be dropped while the old pipeline was still tearing down, and a
+	# SIGKILLed reader would leave its children holding the lock forever.
+	printf '%s' "${paragraphs[$i]}" | "$PIPER_SPEAK" "${speak_args[@]}" 9>&- &
 	child=$!
 	echo "$child" > "$CUR_FILE"
 	wait "$child"

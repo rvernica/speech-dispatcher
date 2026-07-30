@@ -153,9 +153,21 @@ four are registered as speech-dispatcher voice *types*:
 | FEMALE3 | `en_GB-alba-medium` |
 | MALE1 | `en_US-ryan-high` |
 
-`DefaultVoiceType "FEMALE1"` is set in `speechd.conf` because
-speech-dispatcher's own default is MALE1, which would otherwise resolve to the
-Ryan voice.
+**Voice *types* turn out to be inert with this module.** `spd-say --voice-type
+male1`, `female1` and `female3` all produce `en_US-hfc_female-medium` — the
+module's `DefaultVoice`. Changing `DefaultVoiceType` in `speechd.conf` does not
+change what the module receives either. Only an explicit synthesis voice is
+honoured:
+
+```sh
+spd-say --wait --synthesis-voice en_US-ryan-high "hello"    # works
+spd-say --wait --voice-type male1 "hello"                   # ignored
+```
+
+So the `AddVoice` table above documents what is installed rather than a working
+selection mechanism, and `DefaultVoiceType "FEMALE1"` in `speechd.conf` is
+harmless but has no effect. To change the default voice for every client, edit
+`DefaultVoice` in `modules/piper-generic.conf` — the hotkey reads that same key.
 
 Add more voices with `download_voices` as above (browse names at
 [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices)), then add an
@@ -280,20 +292,49 @@ apostrophe-injection bug, and at the raw shell level it is — but
 speech-dispatcher escapes the text before substitution, so apostrophes arrive
 intact. It does strip `+`, so "Super+Alt+S" is read aloud as "Super Alt S".
 
+**10. An `flock` belongs to the open file description, and `exec 9>` fds are
+inherited across exec.** The synthesis children therefore held the reader's start
+lock until they finished: a stop followed by a quick restart was silently
+dropped, and a SIGKILLed reader left its children holding the lock forever. Hence
+the `9>&-` on the `piper-speak` invocation. Releasing the lock early instead is
+*not* equivalent — a second invocation does its liveness check *before* taking
+the lock, so it would pass that check, acquire the just-released lock, and two
+readers would speak at once.
+
+**11. `wl-copy` forks a daemon that keeps stderr on whatever it inherited.** It
+reopens stdout to `/dev/null` but not stderr, so piping the output of any script
+that calls `wl-copy` leaves that daemon holding the pipe and the reader never
+sees EOF. It can also block long enough to matter, so bound it with `timeout`.
+
+**12. Voice types are inert** with this module — see [Voices](#voices).
+
 ## Tests
 
 ```sh
 tests/smoke.sh
 ```
 
-Covers argument handling (including missing option values, which once caused an
-infinite loop), stale and malformed pid files, the empty selection, and paragraph
-splitting. Runs against the installed symlinks in `~/.local/bin`, so it tests
-what the keyboard shortcuts actually invoke. Every invocation is wrapped in
-`timeout`, so a hang is reported as a failure rather than wedging the run.
+19 assertions covering:
 
-It overwrites the PRIMARY selection and briefly plays audio. Also runs
-`shellcheck` over both scripts when present:
+- argument handling — missing option values (which once caused a 100% CPU spin),
+  non-numeric and fractional rates, unknown flags, a nonexistent voice
+- stale state — a pid file naming a live process that isn't ours, and a
+  malformed one; both must be discarded without killing anything
+- the empty selection
+- paragraph splitting — blank-line separation, and soft wraps staying together
+- that the voice the hotkey requests matches `DefaultVoice`
+- that two near-simultaneous starts yield exactly one reader (the `flock` path)
+- that a concurrently running speech-dispatcher playback survives a hotkey stop
+
+Runs against the installed symlinks in `~/.local/bin`, so it tests what the
+keyboard shortcuts actually invoke. Every invocation is wrapped in `timeout`, so
+a hang is reported as a failure rather than wedging the run. Takes about 30
+seconds.
+
+It overwrites the PRIMARY selection and briefly plays audio. Trace files are
+redirected into a temp directory via `$READ_ALOUD_DEBUG` and
+`$PIPER_SPEAK_DEBUG`, so a debugging session in `~/.cache` is left untouched.
+Also runs `shellcheck` over both scripts when present:
 
 ```sh
 sudo dnf install ShellCheck
@@ -305,11 +346,17 @@ The module's own log stays empty at `Debug 0`, so both scripts have opt-in
 tracing controlled by the presence of a file:
 
 ```sh
-touch ~/.cache/piper-speak.debug     # logs voice, rate, length_scale, sample_rate
+touch ~/.cache/piper-speak.debug     # logs requested/resolved voice, rate, length_scale
 touch ~/.cache/read-aloud.debug      # logs paragraph progress, skip/stop events
 # reproduce, then read the file
 rm ~/.cache/piper-speak.debug ~/.cache/read-aloud.debug
 ```
+
+Both paths are overridable with `$PIPER_SPEAK_DEBUG` and `$READ_ALOUD_DEBUG`. The
+`requested=` field distinguishes "the caller asked for this voice" from "the
+caller asked for nothing and the default was used" — indistinguishable from
+`voice=` alone when the two happen to coincide, which is exactly what made the
+voice-type behaviour above hard to pin down.
 
 speech-dispatcher's own logs are in `/run/user/$UID/speech-dispatcher/log/`.
 Raise verbosity with `Debug 1` in `modules/piper-generic.conf`.
