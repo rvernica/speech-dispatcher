@@ -276,6 +276,16 @@ for para in re.split(r"\n\s*\n", sys.stdin.read()):
 
 [ "${#paragraphs[@]}" -gt 0 ] || exit 0
 
+# Discard any CUR_FILE left behind by a previous session. Nothing else will:
+# pid_alive no longer cleans it (see there), so after a SIGKILLed reader — whose
+# EXIT trap never ran — it survives with a dead pid. Doing it here is
+# unambiguously safe: the start lock is held and no reader exists yet. Ordered
+# before PID_FILE so there is never an instant where PID_FILE names a live reader
+# while CUR_FILE still holds the previous session's pid — a --stop landing there
+# would call silence_current on a pid that may since have been reused, and
+# speech-dispatcher's own sd_generic invocation has "piper-speak" in its command
+# line too, so the identity check would not catch it.
+rm --force "$CUR_FILE"
 echo $$ > "$PID_FILE"
 trap 'silence_current; rm --force "$PID_FILE"; exit 0' TERM INT HUP
 trap 'rm --force "$PID_FILE" "$CUR_FILE"' EXIT
@@ -291,7 +301,16 @@ for i in "${!paragraphs[@]}"; do
 	# would hold the start lock themselves, so a stop followed by a quick restart
 	# would be dropped while the old pipeline was still tearing down, and a
 	# SIGKILLed reader would leave its children holding the lock forever.
-	printf '%s' "${paragraphs[$i]}" | "$PIPER_SPEAK" "${speak_args[@]}" 9>&- &
+	#
+	# On *both* sides, because a redirection binds to its own pipeline element.
+	# `printf` is a builtin, so bash forks a subshell for the left-hand side that
+	# inherits fd 9; for a paragraph larger than the 64 KiB pipe buffer it blocks
+	# in write() and would hold the lock until piper-speak drained it. Closing it
+	# per-element rather than wrapping the pipeline in `{ ... } 9>&- &` keeps $!
+	# pointing at piper-speak — a brace group would make it the subshell, whose
+	# command line has no "piper-speak" in it, so pid_matches would stop
+	# recognising the child and --skip would silently do nothing.
+	printf '%s' "${paragraphs[$i]}" 9>&- | "$PIPER_SPEAK" "${speak_args[@]}" 9>&- &
 	child=$!
 	echo "$child" > "$CUR_FILE"
 	wait "$child"

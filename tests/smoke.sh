@@ -173,19 +173,41 @@ quiesce() {
 	sleep 1
 }
 
+# Needed by both the rate-mapping assertion and the voice section below.
+want_voice=$(sed --quiet --regexp-extended 's/^DefaultVoice[[:space:]]+"?([^"[:space:]]+)"?.*/\1/p' \
+	"$MODULE_CONF" 2>/dev/null | tail --lines=1)
+
 printf '\n== piper-speak argument handling ==\n'
 expect_rc 2 'missing value for --rate is rejected, not looped' "$PIPER_SPEAK" --rate
 expect_rc 2 'missing value for --voice is rejected, not looped' "$PIPER_SPEAK" --voice
 expect_rc 2 'unknown flag is rejected' "$PIPER_SPEAK" --nonsense
+# Each of these was accepted by the character-class check this guard replaced,
+# and then read by awk's strtod as 0, 0, 5 and 1 respectively — speaking at a
+# wrong speed with no sign the value had been mangled.
 expect_rc 2 'non-numeric --rate is rejected, not coerced to 0' "$PIPER_SPEAK" --rate abc
-expect_rc 2 'trailing-sign --rate is rejected, not coerced to 5' "$PIPER_SPEAK" --rate 5-
 expect_rc 2 'a bare sign --rate is rejected, not coerced to 0' "$PIPER_SPEAK" --rate -
-# Fractional rates are valid — 2^(-12.5/100) is a usable length scale. Paired
-# with an unresolvable voice so the run stops at the model lookup instead of
-# starting a synthesis pipeline on the suite's own stdin; rc=1 rather than rc=2
-# is what proves the rate itself was accepted.
-expect_rc 1 'fractional --rate is accepted' "$PIPER_SPEAK" --rate 12.5 --voice definitely-not-a-voice
+expect_rc 2 'trailing-sign --rate is rejected, not coerced to 5' "$PIPER_SPEAK" --rate 5-
+expect_rc 2 'interior-sign --rate is rejected, not coerced to 1' "$PIPER_SPEAK" --rate 1-2
 expect_rc 1 'nonexistent voice fails with a message' "$PIPER_SPEAK" --voice definitely-not-a-voice
+
+# Assert the fractional rate actually reaches awk and maps correctly, rather
+# than only that it parsed. An rc-based check cannot do this: the run would exit
+# at the voice lookup before awk ever sees the value, and rc=1 is also what a
+# missing $PIPER returns, so it could pass without touching the rate at all.
+if [ -z "$want_voice" ]; then
+	skip "no DefaultVoice in $MODULE_CONF, cannot check rate mapping"
+else
+	: > "$PIPER_SPEAK_DEBUG"
+	printf '' | timeout 10 "$PIPER_SPEAK" --rate 12.5 --voice "$want_voice" > /dev/null 2>&1
+	# 2^(-12.5/100) = 0.9170. Spelled out rather than recomputed here, so that
+	# changing the mapping in piper-speak fails this assertion instead of moving
+	# both sides together.
+	if grep --quiet 'rate=12.5 length_scale=0.9170' "$PIPER_SPEAK_DEBUG" 2>/dev/null; then
+		ok 'a fractional --rate is accepted and maps to the right length scale'
+	else
+		bad "fractional --rate mapping wrong; trace: $(head --lines=1 "$PIPER_SPEAK_DEBUG" 2>/dev/null)"
+	fi
+fi
 
 printf '\n== read-selection-aloud argument handling ==\n'
 expect_rc 2 'unknown flag is rejected' "$READ_ALOUD" --nonsense
@@ -266,8 +288,6 @@ else
 fi
 
 printf '\n== voice reaches piper-speak ==\n'
-want_voice=$(sed --quiet --regexp-extended 's/^DefaultVoice[[:space:]]+"?([^"[:space:]]+)"?.*/\1/p' \
-	"$MODULE_CONF" 2>/dev/null | tail --lines=1)
 if [ -z "$want_voice" ]; then
 	skip "no DefaultVoice in $MODULE_CONF"
 else
@@ -298,6 +318,64 @@ if [ "$n" -eq 1 ]; then
 else
 	bad "two near-simultaneous starts yielded $n readers (expected exactly 1)"
 fi
+quiesce
+
+# The mirror image of the flock assertion above: that lock must not swallow a
+# legitimate start. stop_all waits for the reader to exit precisely so the lock
+# is free by the time it returns — without that wait, the second of two quick
+# Alt+Esc presses can be dropped with an "already being started" notification.
+printf '\n== a stop does not swallow the start after it ==\n'
+quiesce
+set_primary "A first passage long enough that the reader is still speaking when it is stopped.
+
+A second paragraph to keep the reader alive."
+sleep 0.3
+timeout 25 "$READ_ALOUD" > /dev/null 2>&1 &
+sleep 2
+: > "$READ_ALOUD_DEBUG"
+# No sleep between the two: this is the back-to-back keypress being reproduced.
+timeout 10 "$READ_ALOUD" --stop > /dev/null 2>&1
+timeout 25 "$READ_ALOUD" > /dev/null 2>&1 &
+sleep 2.5
+n=$(count_readers)
+if grep --quiet 'another start is already in progress' "$READ_ALOUD_DEBUG" 2>/dev/null; then
+	bad 'the start right after a stop was dropped on the lock'
+elif [ "$n" -eq 1 ]; then
+	ok 'a start immediately after a stop is honoured, not dropped on the lock'
+else
+	bad "expected exactly 1 reader after stop-then-start, found $n"
+fi
+quiesce
+
+# CUR_FILE belongs to the reader loop. An external --skip that judges it stale
+# must leave it alone: the loop may already have replaced it with the next
+# paragraph's live pid, and unlinking that would leave the child unsupervised
+# and further skips silent no-ops.
+printf '\n== an external --skip leaves current.pid to the reader loop ==\n'
+quiesce
+set_primary "A passage long enough to still be mid-paragraph when the skip arrives, with several clauses to draw it out."
+sleep 0.3
+timeout 25 "$READ_ALOUD" > /dev/null 2>&1 &
+sleep 2
+# A live process we own whose command line is not piper-speak, so kill -0
+# succeeds and only the identity check rejects it — the same shape as the
+# reader.pid case above, and it lets us prove nothing was killed by mistake.
+sleep 60 &
+cur_victim=$!
+echo "$cur_victim" > "$STATE_DIR/current.pid"
+timeout 10 "$READ_ALOUD" --skip > /dev/null 2>&1
+if [ -e "$STATE_DIR/current.pid" ]; then
+	ok 'an external --skip leaves a stale current.pid in place'
+else
+	bad 'an external --skip unlinked current.pid, which the loop owns'
+fi
+if kill -0 "$cur_victim" 2>/dev/null; then
+	ok 'a current.pid naming a live non-piper-speak process is not killed'
+else
+	bad 'a current.pid naming a live non-piper-speak process was killed'
+fi
+kill "$cur_victim" 2>/dev/null
+wait "$cur_victim" 2>/dev/null
 quiesce
 
 printf '\n== speech-dispatcher playback survives a hotkey stop ==\n'

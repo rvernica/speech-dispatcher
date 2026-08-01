@@ -298,10 +298,14 @@ intact. It does strip `+`, so "Super+Alt+S" is read aloud as "Super Alt S".
 inherited across exec.** The synthesis children therefore held the reader's start
 lock until they finished: a stop followed by a quick restart was silently
 dropped, and a SIGKILLed reader left its children holding the lock forever. Hence
-the `9>&-` on the `piper-speak` invocation. Releasing the lock early instead is
-*not* equivalent — a second invocation does its liveness check *before* taking
-the lock, so it would pass that check, acquire the just-released lock, and two
-readers would speak at once.
+the `9>&-` on the `piper-speak` invocation — and on the `printf` beside it, since
+a redirection binds only to its own pipeline element and `printf` being a builtin
+means bash forks a subshell for it that inherits fd 9 just the same. (Wrapping
+the whole pipeline in `{ ... } 9>&-` would close both in one go but make `$!` the
+subshell instead of `piper-speak`, breaking the identity check that `--skip`
+relies on.) Releasing the lock early instead is *not* equivalent — a second
+invocation does its liveness check *before* taking the lock, so it would pass
+that check, acquire the just-released lock, and two readers would speak at once.
 
 **11. `wl-copy` forks a daemon that keeps stderr on whatever it inherited.** It
 reopens stdout to `/dev/null` but not stderr, so piping the output of any script
@@ -321,12 +325,17 @@ Assertions covering:
 - argument handling — missing option values (which once caused a 100% CPU spin),
   rates that would otherwise be coerced to a wrong number, unknown flags, a
   nonexistent voice
+- that a fractional rate reaches `awk` and maps to the expected length scale
 - stale state — a pid file naming a live process that isn't ours, and a
   malformed one; both must be discarded without killing anything
 - the empty selection
 - paragraph splitting — blank-line separation, and soft wraps staying together
 - that the voice the hotkey requests matches `DefaultVoice`
-- that two near-simultaneous starts yield exactly one reader (the `flock` path)
+- that two near-simultaneous starts yield exactly one reader (the `flock` path),
+  and — the mirror image — that a start immediately after a stop is *not* dropped
+  on that same lock
+- that an external `--skip` leaves a stale `current.pid` for the reader loop to
+  replace, and kills nothing when the pid is not one of ours
 - that a concurrently running speech-dispatcher playback survives a hotkey stop
 
 Runs against the installed symlinks in `~/.local/bin`, so it tests what the
