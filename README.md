@@ -340,8 +340,8 @@ Assertions covering:
 
 Runs against the installed symlinks in `~/.local/bin`, so it tests what the
 keyboard shortcuts actually invoke. Every invocation is wrapped in `timeout`, so
-a hang is reported as a failure rather than wedging the run. Takes about 30
-seconds.
+a hang is reported as a failure rather than wedging the run. Takes about 45
+seconds, longer when the `flock` section has to retry for the race it needs.
 
 It overwrites the PRIMARY selection and briefly plays audio. Trace files are
 redirected into a temp directory via `$READ_ALOUD_DEBUG` and

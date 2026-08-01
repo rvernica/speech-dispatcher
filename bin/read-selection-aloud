@@ -88,16 +88,51 @@ pid_matches() {
 	tr '\0' '\n' < "/proc/$pid/cmdline" | grep --quiet --fixed-strings -- "$want"
 }
 
+# Start time of a process, in clock ticks since boot: field 22 of
+# /proc/<pid>/stat. The kernel reuses pids but never the (pid, start time) pair,
+# so recording both is what makes an identity check exact.
+proc_starttime() {
+	local pid=$1 rest
+	rest=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+	# comm (field 2) is parenthesised and may itself contain spaces and ')', so
+	# drop everything through the final ") ". The remainder begins at field 3,
+	# which puts starttime at offset 20.
+	rest=${rest##*') '}
+	printf '%s\n' "$rest" | awk '{ print $20 }'
+}
+
+# Echo the pid recorded in CUR_FILE if that process is still *exactly* the child
+# this reader spawned, else return 1.
+#
+# CUR_FILE gets an exact check rather than the command-line one below because
+# its command line is not distinguishing: speech-dispatcher's own sd_generic
+# invokes piper-speak too, so after pid reuse a match on "piper-speak" could
+# name its synthesis child instead of ours, and killing that is precisely the
+# cross-client cut-off this whole design exists to avoid.
+cur_child() {
+	local pid want now
+	read -r pid want < "$CUR_FILE" 2>/dev/null || return 1
+	case $pid in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	# No start time recorded means the file was written by something other than
+	# the reader loop (a test, an older version); treat it as unusable rather
+	# than falling back to a check we know is ambiguous.
+	[ -n "$want" ] || return 1
+	now=$(proc_starttime "$pid") || return 1
+	[ -n "$now" ] && [ "$now" = "$want" ] || return 1
+	printf '%s\n' "$pid"
+}
+
 # $1 = pid file, $2 = string expected in that process's command line, $3 =
 # literal "cleanup" to discard the file when it is stale, so a bad file cannot
 # wedge the toggle forever.
 #
-# Cleanup is opt-in rather than automatic because the two pid files have very
-# different lifecycles. PID_FILE is written once per session and wants it. But
-# CUR_FILE is rewritten for every paragraph, so an external --skip that finds a
-# dead pid there may well be looking at a value the loop has already replaced:
-# unlinking it would drop the *next* paragraph's freshly recorded pid, leaving
-# that child unsupervised and further skips as silent no-ops until it finishes.
+# Only PID_FILE goes through here now; CUR_FILE uses cur_child above. Cleanup
+# stays opt-in because the two files have very different lifecycles: PID_FILE is
+# written once per session and wants it, whereas CUR_FILE is rewritten for every
+# paragraph, so unlinking it on a stale read could drop the *next* paragraph's
+# freshly registered pid and leave that child unsupervised.
 pid_alive() {
 	local f=$1 want=$2 cleanup=${3:-} pid
 	[ -r "$f" ] || return 1
@@ -127,10 +162,7 @@ pid_alive() {
 # skipping here also cut off Firefox Reader Mode or Orca mid-sentence.
 silence_current() {
 	local pid kids
-	# No `cleanup` argument: see pid_alive. A stale CUR_FILE is the loop's to
-	# replace, not ours to unlink.
-	if pid_alive "$CUR_FILE" piper-speak; then
-		pid=$(cat "$CUR_FILE")
+	if pid=$(cur_child); then
 		# Collect the pipeline members before killing the wrapper: once it is
 		# gone, so is the parent link. piper-speak traps TERM and tears down its
 		# own pipeline, so these are only a fallback for a missed trap.
@@ -276,15 +308,21 @@ for para in re.split(r"\n\s*\n", sys.stdin.read()):
 
 [ "${#paragraphs[@]}" -gt 0 ] || exit 0
 
-# Discard any CUR_FILE left behind by a previous session. Nothing else will:
-# pid_alive no longer cleans it (see there), so after a SIGKILLed reader — whose
-# EXIT trap never ran — it survives with a dead pid. Doing it here is
-# unambiguously safe: the start lock is held and no reader exists yet. Ordered
-# before PID_FILE so there is never an instant where PID_FILE names a live reader
-# while CUR_FILE still holds the previous session's pid — a --stop landing there
-# would call silence_current on a pid that may since have been reused, and
-# speech-dispatcher's own sd_generic invocation has "piper-speak" in its command
-# line too, so the identity check would not catch it.
+# Deal with a CUR_FILE left behind by a previous session before registering this
+# one. Nothing else will: cleanup is opt-in in pid_alive, so after a SIGKILLed
+# reader — whose EXIT trap never ran — the file survives.
+#
+# SIGKILL does not take the synthesis child with it, so that pid may name a live
+# orphan still speaking. Silencing it is the right thing and is safe to do here:
+# cur_child compares the recorded start time, so it either is the exact process
+# our previous session spawned or it is not a match at all. Without that check
+# this would have to abandon the orphan — unstoppable for the rest of its
+# paragraph, since it is not a descendant of the new reader and the stop_all
+# sweep would miss it.
+#
+# Ordered before PID_FILE so there is never an instant where PID_FILE names a
+# live reader while CUR_FILE still refers to the previous session.
+silence_current
 rm --force "$CUR_FILE"
 echo $$ > "$PID_FILE"
 trap 'silence_current; rm --force "$PID_FILE"; exit 0' TERM INT HUP
@@ -312,7 +350,9 @@ for i in "${!paragraphs[@]}"; do
 	# recognising the child and --skip would silently do nothing.
 	printf '%s' "${paragraphs[$i]}" 9>&- | "$PIPER_SPEAK" "${speak_args[@]}" 9>&- &
 	child=$!
-	echo "$child" > "$CUR_FILE"
+	# pid plus start time, so a later --skip/--stop can prove the process it is
+	# about to kill is still this exact child and not a pid-reuse lookalike.
+	printf '%s %s\n' "$child" "$(proc_starttime "$child")" > "$CUR_FILE"
 	wait "$child"
 	log "  paragraph $((i + 1)) returned rc=$?"
 	rm --force "$CUR_FILE"
