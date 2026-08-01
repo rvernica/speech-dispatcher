@@ -61,6 +61,12 @@ if [ -L "$STATE_DIR" ]; then
 	printf 'read-selection-aloud: state dir is a symlink, refusing: %s\n' "$STATE_DIR" >&2
 	exit 1
 fi
+# SC2174 (--mode only applies to the deepest directory) does not bite here: both
+# branches above put STATE_DIR directly inside a directory that already exists,
+# so exactly one level is ever created and --mode governs it. Keep the mode on
+# the mkdir rather than a following chmod — that would leave the directory
+# briefly world-readable under the /tmp fallback.
+# shellcheck disable=SC2174
 mkdir --parents --mode=700 "$STATE_DIR" || exit 1
 if [ "$(stat --format=%u "$STATE_DIR" 2>/dev/null)" != "$(id --user)" ]; then
 	printf 'read-selection-aloud: state dir not owned by us, refusing: %s\n' "$STATE_DIR" >&2
@@ -82,21 +88,32 @@ pid_matches() {
 	tr '\0' '\n' < "/proc/$pid/cmdline" | grep --quiet --fixed-strings -- "$want"
 }
 
-# $1 = pid file, $2 = string expected in that process's command line. Discards
-# the pid file when it is stale, so a bad file cannot wedge the toggle forever.
+# $1 = pid file, $2 = string expected in that process's command line, $3 =
+# literal "cleanup" to discard the file when it is stale, so a bad file cannot
+# wedge the toggle forever.
+#
+# Cleanup is opt-in rather than automatic because the two pid files have very
+# different lifecycles. PID_FILE is written once per session and wants it. But
+# CUR_FILE is rewritten for every paragraph, so an external --skip that finds a
+# dead pid there may well be looking at a value the loop has already replaced:
+# unlinking it would drop the *next* paragraph's freshly recorded pid, leaving
+# that child unsupervised and further skips as silent no-ops until it finishes.
 pid_alive() {
-	local f=$1 want=$2 pid
+	local f=$1 want=$2 cleanup=${3:-} pid
 	[ -r "$f" ] || return 1
 	pid=$(cat "$f" 2>/dev/null) || return 1
 	case $pid in
 	'' | *[!0-9]*)
-		rm --force "$f"
+		[ "$cleanup" = cleanup ] && rm --force "$f"
 		return 1
 		;;
 	esac
 	if ! kill -0 "$pid" 2>/dev/null || ! pid_matches "$pid" "$want"; then
-		log "discarding stale pid file $f (pid $pid)"
-		rm --force "$f"
+		log "stale pid file $f (pid $pid)"
+		if [ "$cleanup" = cleanup ]; then
+			log "  discarding $f"
+			rm --force "$f"
+		fi
 		return 1
 	fi
 	return 0
@@ -110,6 +127,8 @@ pid_alive() {
 # skipping here also cut off Firefox Reader Mode or Orca mid-sentence.
 silence_current() {
 	local pid kids
+	# No `cleanup` argument: see pid_alive. A stale CUR_FILE is the loop's to
+	# replace, not ours to unlink.
 	if pid_alive "$CUR_FILE" piper-speak; then
 		pid=$(cat "$CUR_FILE")
 		# Collect the pipeline members before killing the wrapper: once it is
@@ -129,19 +148,45 @@ silence_current() {
 }
 
 stop_all() {
-	local reader kids
-	if pid_alive "$PID_FILE" read-selection-aloud; then
+	local reader kids grandkids k g i
+	if pid_alive "$PID_FILE" read-selection-aloud cleanup; then
 		reader=$(cat "$PID_FILE")
 		# There is a window between spawning a paragraph's child and recording its
 		# pid. A signal landing in it leaves the reader's own trap looking at a
 		# stale CUR_FILE, so that child would keep speaking with nothing left to
 		# stop it. Sweep the reader's own descendants to cover it — scoped to our
 		# reader, so other speech-dispatcher clients are untouched.
+		#
+		# Two generations, and both collected *before* any kill: the children are
+		# piper-speak wrappers, the grandchildren their piper/pw-play pipelines.
+		# piper-speak starts that pipeline a few lines before installing its TERM
+		# trap, so a signal landing in the gap kills the wrapper outright and
+		# reparents the pipeline — after which no parent link is left to find it
+		# by, and the silence_current below would find nothing to sweep.
 		kids=$(pgrep --parent "$reader" 2>/dev/null) || kids=
+		grandkids=
+		for k in $kids; do
+			g=$(pgrep --parent "$k" 2>/dev/null) && grandkids="$grandkids $g"
+		done
 		kill "$reader" 2>/dev/null
 		# Word splitting is intended here — pgrep may return several pids.
 		# shellcheck disable=SC2086
 		[ -n "$kids" ] && kill $kids 2>/dev/null
+		# shellcheck disable=SC2086
+		[ -n "${grandkids// /}" ] && kill $grandkids 2>/dev/null
+		# Wait for the reader to actually go before returning. The start lock is
+		# held for the whole session, so a `--stop` that returns while the reader
+		# is still dying makes an immediately following start — the second of two
+		# quick Alt+Esc presses — fail the flock and report "already being
+		# started" for what is really a dropped keypress.
+		#
+		# pid_matches rather than `kill -0`: a reader whose parent has not reaped
+		# it yet is a zombie, and `kill -0` succeeds on zombies. /proc/<pid>/cmdline
+		# is empty for one, so pid_matches correctly calls it gone.
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			pid_matches "$reader" read-selection-aloud || break
+			sleep 0.05
+		done
 	fi
 	silence_current
 	rm --force "$PID_FILE" "$CUR_FILE"
@@ -150,7 +195,7 @@ stop_all() {
 
 case "${1:-}" in
 --skip)
-	if pid_alive "$PID_FILE" read-selection-aloud; then
+	if pid_alive "$PID_FILE" read-selection-aloud cleanup; then
 		log "skip requested"
 		# Leave the loop alone: it advances when its child dies.
 		silence_current
@@ -172,7 +217,7 @@ case "${1:-}" in
 esac
 
 # Bare invocation toggles.
-if pid_alive "$PID_FILE" read-selection-aloud; then
+if pid_alive "$PID_FILE" read-selection-aloud cleanup; then
 	log "toggle -> stop"
 	stop_all
 	exit 0

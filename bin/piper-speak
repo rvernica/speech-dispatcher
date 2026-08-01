@@ -45,12 +45,19 @@ while [ $# -gt 0 ]; do
 		require_value --rate $#
 		# Validate numerically: awk would silently coerce "abc" to 0 and speak
 		# at the default speed, which looks like the flag being ignored.
-		case $2 in
-		'' | *[!0-9+-]* | *[+-]*[+-]*)
-			printf 'piper-speak: --rate needs an integer, got: %s\n' "$2" >&2
+		#
+		# Matched as a whole number rather than by character class: a class check
+		# lets "-", "5-" and "1-2" through, and awk's strtod then reads those as
+		# 0, 5 and 1 — the exact silent-coercion failure this guards against.
+		# Fractions are accepted because they are meaningful (2^(-12.5/100) is a
+		# perfectly good length scale) and because rejecting them would make
+		# `GenericRateForceInteger 1` in modules/piper-generic.conf load-bearing:
+		# comment that line out and every speech-dispatcher utterance would exit 2
+		# with no audible symptom.
+		if [[ ! $2 =~ ^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
+			printf 'piper-speak: --rate needs a number, got: %s\n' "$2" >&2
 			exit 2
-			;;
-		esac
+		fi
 		rate=$2
 		shift 2
 		;;

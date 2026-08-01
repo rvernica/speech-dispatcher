@@ -99,10 +99,10 @@ echo "text" | piper-speak --rate 40                     # bypass speech-dispatch
 # onnxruntime wheels.
 uv tool install --python 3.12 piper-tts
 
-# Voices. All four are needed because modules/piper-generic.conf registers four
-# AddVoice entries; selecting a voice type whose model is absent fails with no
-# audible feedback. Drop the ones you don't want from that file if you'd rather
-# fetch fewer (~60 MB each, 116 MB for ryan-high).
+# Voices. Only the one named by DefaultVoice in modules/piper-generic.conf is
+# required; the other three are here so `spd-say --synthesis-voice <name>` can
+# reach them. Fetch fewer if you'd rather (~60 MB each, 116 MB for ryan-high) —
+# see Voices below for why the AddVoice entries do not select anything.
 mkdir --parents ~/.local/share/piper/voices
 ~/.local/share/uv/tools/piper-tts/bin/python -m piper.download_voices \
     --download-dir ~/.local/share/piper/voices \
@@ -170,11 +170,13 @@ harmless but has no effect. To change the default voice for every client, edit
 `DefaultVoice` in `modules/piper-generic.conf` — the hotkey reads that same key.
 
 Add more voices with `download_voices` as above (browse names at
-[rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices)), then add an
-`AddVoice` line to `modules/piper-generic.conf` and restart the daemon. `medium`
-is the quality sweet spot; `high` sounds marginally better but synthesises
-noticeably slower, which matters because playback cannot start until synthesis
-does.
+[rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices)). To make one
+the default, point `DefaultVoice` in `modules/piper-generic.conf` at it and
+restart the daemon; to reach it per-message, use `spd-say --synthesis-voice
+<name>`. An `AddVoice` line keeps the table above honest but selects nothing on
+its own — `--voice-type` is inert here. `medium` is the quality sweet spot;
+`high` sounds marginally better but synthesises noticeably slower, which matters
+because playback cannot start until synthesis does.
 
 Reclaim ~236 MB by dropping the three unused voices (also remove their
 `AddVoice` lines):
@@ -314,10 +316,11 @@ sees EOF. It can also block long enough to matter, so bound it with `timeout`.
 tests/smoke.sh
 ```
 
-19 assertions covering:
+Assertions covering:
 
 - argument handling — missing option values (which once caused a 100% CPU spin),
-  non-numeric and fractional rates, unknown flags, a nonexistent voice
+  rates that would otherwise be coerced to a wrong number, unknown flags, a
+  nonexistent voice
 - stale state — a pid file naming a live process that isn't ours, and a
   malformed one; both must be discarded without killing anything
 - the empty selection

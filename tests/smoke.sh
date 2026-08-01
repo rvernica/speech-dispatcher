@@ -110,7 +110,18 @@ count_readers() {
 import os, sys
 script = sys.argv[1]
 mine = {os.getpid(), os.getppid()}
-n = 0
+
+def ppid(pid):
+    try:
+        with open(f'/proc/{pid}/status') as fh:
+            for line in fh:
+                if line.startswith('PPid:'):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+candidates = set()
 for entry in os.scandir('/proc'):
     if not entry.name.isdigit():
         continue
@@ -130,8 +141,14 @@ for entry in os.scandir('/proc'):
     if os.path.basename(args[0]) == 'timeout':
         continue
     if any(script in a for a in args) and not any(a.startswith('--') for a in args):
-        n += 1
-print(n)
+        candidates.add(pid)
+
+# A forked bash subshell keeps its parent's argv, so the left-hand side of the
+# reader's `printf | piper-speak` pipeline and its process substitutions also
+# present as `bash .../read-selection-aloud` with no `--` argument. Those are
+# children of a reader; a genuine reader's own parent (a shell, or the `timeout`
+# wrapper skipped above) is never a candidate. So drop anything parented by one.
+print(sum(1 for pid in candidates if ppid(pid) not in candidates))
 PYCOUNT
 }
 
@@ -161,7 +178,13 @@ expect_rc 2 'missing value for --rate is rejected, not looped' "$PIPER_SPEAK" --
 expect_rc 2 'missing value for --voice is rejected, not looped' "$PIPER_SPEAK" --voice
 expect_rc 2 'unknown flag is rejected' "$PIPER_SPEAK" --nonsense
 expect_rc 2 'non-numeric --rate is rejected, not coerced to 0' "$PIPER_SPEAK" --rate abc
-expect_rc 2 'fractional --rate is rejected' "$PIPER_SPEAK" --rate 1.5
+expect_rc 2 'trailing-sign --rate is rejected, not coerced to 5' "$PIPER_SPEAK" --rate 5-
+expect_rc 2 'a bare sign --rate is rejected, not coerced to 0' "$PIPER_SPEAK" --rate -
+# Fractional rates are valid — 2^(-12.5/100) is a usable length scale. Paired
+# with an unresolvable voice so the run stops at the model lookup instead of
+# starting a synthesis pipeline on the suite's own stdin; rc=1 rather than rc=2
+# is what proves the rate itself was accepted.
+expect_rc 1 'fractional --rate is accepted' "$PIPER_SPEAK" --rate 12.5 --voice definitely-not-a-voice
 expect_rc 1 'nonexistent voice fails with a message' "$PIPER_SPEAK" --voice definitely-not-a-voice
 
 printf '\n== read-selection-aloud argument handling ==\n'
@@ -171,6 +194,8 @@ expect_rc 0 '--skip is a no-op when nothing is reading' "$READ_ALOUD" --skip
 expect_rc 0 '--stop is a no-op when nothing is reading' "$READ_ALOUD" --stop
 
 printf '\n== stale state handling ==\n'
+# Mirrors the script's own mkdir, including the SC2174 rationale there.
+# shellcheck disable=SC2174
 mkdir --parents --mode=700 "$STATE_DIR"
 # A live process we own, so `kill -0` succeeds and only the /proc identity check
 # can reject it. Using pid 1 would fail `kill -0` with EPERM and never reach the
